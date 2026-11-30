@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-
 #  Copyright (c) 2026 Huawei Technologies Co., Ltd.
 #  Copyright contributors to the vLLM project
 #
@@ -16,7 +14,6 @@
 #  limitations under the License.
 
 # Adapted from
-# https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py (Apache-2.0)
 # https://github.com/vllm-project/vllm/blob/v0.10.1/vllm/entrypoints/openai/protocol.py (Apache-2.0)
 #
 # Modified by Huawei Technologies Co., Ltd. for the vLLM-ops project.
