@@ -1,16 +1,33 @@
+#  Copyright (c) 2026 Huawei Technologies Co., Ltd.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
 # Adapted from https://github.com/sgl-project/sglang/blob/v0.5.1/sgl-router/src/routers/router.rs
+#
+# Modified by Huawei Technologies Co., Ltd. for the vLLM-ops project.
 
 import random
 import threading
 import time
 from abc import ABC
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from threading import Thread
 from typing import Dict, List, Optional, Tuple
 
 from src.tree import Tree
+from utils.config import CapacityConfig
 from utils.error import NoAvailableWorkerError
 from utils.logger import logger
 
@@ -47,7 +64,10 @@ class CacheAwareConfig(PolicyConfig):
     balance_abs_threshold: int = 32
     balance_rel_threshold: float = 1.0001
     eviction_interval_secs: int = 60
-    max_tree_size: int = 2**24
+    # Every resource limit of the router lives in the capacity
+    # configuration, so that the tree, the request path and the eviction
+    # thread all agree on the same limits.
+    capacity: CapacityConfig = field(default_factory=CapacityConfig)
 
 
 class RouterType(Enum):
@@ -145,9 +165,11 @@ class CacheAwareRouter(RouterBase):
     4. eviction_interval_secs: (integer)
     Interval between LRU eviction cycles for the approximate trees.
 
-    5. max_tree_size: (integer)
-    Maximum nodes per tree. When exceeded, LRU leaf nodes are evicted
-    during the next eviction cycle.
+    5. capacity: (CapacityConfig)
+    Every resource limit of the router. The tree is bounded by the node
+    budget, the chain depth, the length of a stored text, the per tenant
+    character quota and the global character budget, the worker pool is
+    bounded by the worker limit.
     """
 
     tree: Tree
@@ -161,7 +183,8 @@ class CacheAwareRouter(RouterBase):
     lock: threading.RLock = threading.RLock()
 
     def delete_worker(self, worker_url: str):
-        self.worker_urls.remove(worker_url)
+        if worker_url in self.worker_urls:
+            self.worker_urls.remove(worker_url)
         with self.lock:
             self.processed_queue.pop(worker_url, None)
             self.running_queue.pop(worker_url, None)
@@ -246,7 +269,12 @@ class RouteSelector:
             balance_rel_threshold = policy_config.balance_rel_threshold
 
             # 初始化树和队列
-            tree = Tree()
+            # The tree is bounded by the capacity configuration: the node
+            # budget caps the number of nodes, the depth the length of a
+            # chain, the text length the number of characters stored per
+            # insertion and the global budget the memory of the whole tree
+            # (CWE-400, CWE-770).
+            tree = Tree(capacity=policy_config.capacity)
             running_queue = {url: 0 for url in worker_urls}
             processed_queue = {url: 0 for url in worker_urls}
 
@@ -259,7 +287,11 @@ class RouteSelector:
                         break
 
                     try:
-                        tree.evict_tenant_by_size(policy_config.max_tree_size)
+                        # The per tenant quota and the global budget of the
+                        # tree. The per tenant quota alone can be bypassed by
+                        # registering many tenants (CWE-770).
+                        tree.evict_tenant_by_size(tree.max_tenant_chars)
+                        tree.evict_to_global_size(tree.max_total_chars)
                         logger.info(f"Processed Queue: {processed_queue}")
                         logger.info(f"Running Queue: {running_queue}")
                     except Exception as e:
@@ -327,7 +359,12 @@ class RouteSelector:
             return True, f"Successfully added worker: {worker_url}"
 
     def remove_worker(self, worker_url: str, router: RouterBase):
-        router.worker_urls.remove(worker_url)
+        # The worker may already be gone (it can be removed concurrently by the
+        # health monitor). ``list.remove`` raises a ValueError in that case,
+        # which would turn the management request into an internal server
+        # error.
+        if worker_url in router.worker_urls:
+            router.worker_urls.remove(worker_url)
         logger.info(f"Removed worker: {worker_url}")
 
         # if cache aware, remove the worker from the tree
